@@ -40,3 +40,7 @@ cargo build --release
 ```
 
 결과물은 `target/release/numpad-fix.exe`입니다. 릴리스 파일은 GitHub Actions가 이 저장소의 소스에서 그대로 빌드합니다(`.github/workflows/build.yml`). 릴리스에 함께 올라가는 `numpad-fix.exe.sha256`으로 받은 파일이 같은지 확인할 수 있습니다.
+
+## 라이선스
+
+MIT — `LICENSE` 파일을 보세요.
