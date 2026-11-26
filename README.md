@@ -2,7 +2,9 @@
 
 **English** | [한국어](README.ko.md)
 
-A tiny Windows tray utility that keeps the **numeric keypad always typing digits** and makes **Shift + Numpad send real numpad keys** (`SHIFT-NUMPAD1` and so on). It was made for games such as World of Warcraft where you bind actions to Shift + Numpad. It is a single standalone executable written in Rust — nothing to install.
+A tiny Windows tray utility that keeps the **numeric keypad always typing digits** and makes **Shift + Numpad send real numpad keys** (`SHIFT-NUMPAD1` and so on). It is a single standalone executable written in Rust — nothing to install.
+
+**Why it exists:** the idea came while playing World of Warcraft, where Shift + Numpad key bindings simply did not work — the game kept receiving `END`, `DOWN` and other arrow keys instead. With numpad-fix running, Shift + Numpad combinations can be bound in the game like any other key.
 
 ## The problem
 
