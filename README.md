@@ -29,7 +29,22 @@
 - **화면을 잠그면 넘버락을 켜기 직전 상태로 돌려 둡니다.** 잠금 화면에서 넘패드로 PIN을 칠 수 있게 하려는 것이고, 잠금을 풀면 다시 끕니다.
 - **관리자 권한으로 실행한 프로그램 창에서는 넘패드가 방향키로 들어갑니다.** Windows가 일반 프로그램이 관리자 창의 키 입력을 바꾸지 못하게 막기 때문입니다. 그런 창을 쓸 때는 트레이에서 잠깐 끄세요.
 - **작업 관리자 등으로 강제 종료하면** 넘버락이 꺼진 채로 남습니다. NumLock 키를 한 번 누르면 돌아옵니다.
+- **네트워크를 쓰지 않습니다.** 어떤 정보도 밖으로 보내지 않습니다.
 - 게임사 정책에 대한 공식 보증은 아닙니다. 1:1 키 바꾸기는 일반적으로 허용되는 범위로 알려져 있습니다.
+
+## 지우는 법
+
+설치 과정이 없어서 지우는 것도 간단합니다.
+
+1. 트레이 메뉴에서 **윈도우 시작 시 실행**의 체크를 풉니다(자동 시작 등록을 지웁니다).
+2. **종료**를 누릅니다. 넘버락이 켜기 직전 상태로 돌아갑니다.
+3. `numpad-fix.exe` 파일을 지웁니다.
+
+체크를 풀지 않고 exe부터 지웠다면, `Win+R` → `regedit` → `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`에서 `numpad-fix` 값을 지우세요. 작업 관리자의 「시작 앱」 탭에서 꺼도 됩니다.
+
+## 코드 서명 정책 (Code signing policy)
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). 팀 역할·서명 대상·개인정보 정책은 [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)에 있습니다.
 
 ## 직접 빌드하기
 
