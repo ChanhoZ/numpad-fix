@@ -1,0 +1,122 @@
+# 빌드·서명·릴리스
+#
+# - main 에 푸시하거나 PR 을 열면: 빌드만 하고 exe 를 작업 결과물(artifact)로 올린다.
+# - v* 태그를 푸시하면: 빌드 → (설정돼 있으면) SignPath 서명 → GitHub 릴리스에 exe 를 올린다.
+#
+# SignPath 서명을 켜는 법 (무료 오픈소스 서명 승인을 받은 뒤):
+#   저장소 Settings → Secrets and variables → Actions 에서
+#   - Secrets:   SIGNPATH_API_TOKEN
+#   - Variables: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG
+#   를 넣는다. SIGNPATH_ORGANIZATION_ID 가 비어 있으면 서명하지 않고 서명 없는 exe 를 릴리스한다.
+#   값이 들어 있는데 서명본이 안 나오면 릴리스하지 않고 실패한다.
+#
+# SignPath 무료 서명은 서명 요청까지의 모든 작업이 GitHub 호스팅 러너에서 돌아야 한다 —
+# 자체 호스팅 러너로 바꾸지 않는다.
+#
+# 액션은 태그가 아니라 커밋 해시로 고정한다(서명 파이프라인이라 남의 태그가 바뀌어도 따라가지 않게).
+# 올릴 때는 `git ls-remote https://github.com/<저장소> refs/tags/<태그>` 로 새 해시를 확인한다.
+
+name: 빌드
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # 빌드 중 의존 패키지의 빌드 스크립트가 돌므로, 토큰을 작업 폴더에 남기지 않는다
+          persist-credentials: false
+
+      - name: 태그와 Cargo.toml 버전이 같은지
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($ver -ne $tag) { Write-Error "태그 v$tag 와 Cargo.toml 버전 $ver 이 다릅니다"; exit 1 }
+
+      - name: Rust 준비
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: 빌드
+        run: cargo build --release --locked
+
+      - name: 결과물 모으기
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/numpad-fix.exe dist/
+
+      - name: 서명 전 exe 올리기
+        id: upload-unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: numpad-fix-unsigned
+          path: dist/numpad-fix.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write   # 릴리스 만들기
+      actions: read     # SignPath 가 작업 결과물을 내려받기
+    steps:
+      - name: SignPath 서명
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: 서명 없는 exe 받기
+        if: vars.SIGNPATH_ORGANIZATION_ID == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: numpad-fix-unsigned
+          path: unsigned
+
+      - name: 릴리스할 파일 고르기
+        shell: pwsh
+        env:
+          SIGNING_CONFIGURED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          if ($env:SIGNING_CONFIGURED -eq 'true') {
+            if (-not (Test-Path signed/numpad-fix.exe)) { Write-Error "서명 설정이 있는데 서명본이 없습니다 — 릴리스하지 않습니다"; exit 1 }
+            Copy-Item signed/numpad-fix.exe release/
+            "서명된 exe 를 릴리스합니다"
+          } else {
+            Copy-Item unsigned/numpad-fix.exe release/
+            "서명 설정이 없어 서명 없는 exe 를 릴리스합니다"
+          }
+          # sha256sum -c 로 검사할 수 있는 형식(해시 두 칸 공백 파일 이름)
+          $h = (Get-FileHash release/numpad-fix.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  numpad-fix.exe" | Out-File -Encoding ascii -NoNewline release/numpad-fix.exe.sha256
+
+      - name: GitHub 릴리스
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            release/numpad-fix.exe
+            release/numpad-fix.exe.sha256
+          generate_release_notes: true

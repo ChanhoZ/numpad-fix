@@ -1,0 +1,554 @@
+//! 넘패드고정 (numpad-fix)
+//!
+//! 넘패드를 항상 숫자 키로 쓰고, Shift+넘패드도 숫자 키 조합으로 보낸다.
+//!
+//! 왜 필요한가:
+//!   넘버락이 켜진 상태에서 Shift+넘패드를 누르면 Windows 가 Shift 를 몰래 떼고
+//!   넘패드를 방향키(End·↓·…)로 바꿔 보낸다. 그래서 게임(와우 등)에서
+//!   Shift+Num1 이 SHIFT-NUMPAD1 이 아니라 END 로 들어간다.
+//!
+//! 어떻게 고치나:
+//!   1) 넘버락을 항상 꺼 둔다 — 꺼져 있으면 Windows 가 Shift 를 건드리지 않는다.
+//!      NumLock 키는 막고, 다른 경로로 켜지면 타이머가 다시 끈다.
+//!      화면을 잠그면 잠금 화면에서 넘패드로 PIN 을 칠 수 있게 원래 상태로 돌려 둔다.
+//!   2) 저수준 키보드 훅으로 넘패드 키를 스캔코드로 알아보고, 원래 숫자 키
+//!      (VK_NUMPAD0~9, VK_DECIMAL)로 바꿔 보낸다. Shift·Ctrl·Alt 는 그대로 남는다.
+//!      전용 방향키·Home·End 는 확장 키라서 건드리지 않는다.
+//!
+//! 스레드:
+//!   - 훅 스레드: 훅을 걸고 메시지만 돈다. 다른 일을 하지 않는다 — 훅 콜백이 늦으면
+//!     Windows 가 훅을 알림 없이 떼어 내므로(LowLevelHooksTimeout), 트레이 처리와 떨어뜨린다.
+//!   - 주 스레드: 트레이 아이콘·메뉴·타이머·잠금 알림.
+
+#![windows_subsystem = "windows"]
+
+use std::cell::Cell;
+use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const APP_NAME: &str = "넘패드고정";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "numpad-fix";
+const MUTEX_NAME: &str = "Local\\numpad-fix-single-instance";
+
+/// 우리가 보낸 키에 다는 표식 — 훅이 자기가 보낸 키를 다시 바꾸지 않게 한다.
+/// 「주입됨」 플래그로 가르지 않는 이유: 화상 키보드·원격 도구가 보낸 넘패드 키는 바꿔야 한다.
+const MARK: usize = 0x4E55_4D50; // "NUMP"
+
+const WM_TRAY: u32 = WM_APP + 1;
+const TIMER_NUMLOCK: usize = 1;
+const TIMER_TRAY_RETRY: usize = 2;
+const NUMLOCK_CHECK_MS: u32 = 500;
+const TRAY_RETRY_MS: u32 = 2000;
+/// 넘버락을 바꾼 직후에는 이만큼 다시 바꾸지 않는다 — 상태를 늦게 읽어 왔다 갔다 하는 것을 막는다
+const NUMLOCK_SETTLE: Duration = Duration::from_secs(2);
+
+const ID_TOGGLE: usize = 1;
+const ID_STARTUP: usize = 2;
+const ID_EXIT: usize = 3;
+
+static TRAY_ON_PNG: &[u8] = include_bytes!("../assets/tray-on.png");
+static TRAY_OFF_PNG: &[u8] = include_bytes!("../assets/tray-off.png");
+
+/// 넘패드 키 11개: (스캔코드, 보낼 가상키). 스캔코드는 넘버락 상태와 상관없이 같다.
+const NUMPAD: [(u32, u16); 11] = [
+    (0x52, VK_NUMPAD0),
+    (0x4F, VK_NUMPAD1),
+    (0x50, VK_NUMPAD2),
+    (0x51, VK_NUMPAD3),
+    (0x4B, VK_NUMPAD4),
+    (0x4C, VK_NUMPAD5),
+    (0x4D, VK_NUMPAD6),
+    (0x47, VK_NUMPAD7),
+    (0x48, VK_NUMPAD8),
+    (0x49, VK_NUMPAD9),
+    (0x53, VK_DECIMAL),
+];
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// 화면이 잠겨 있는 동안 — 넘버락을 건드리지 않는다
+static LOCKED: AtomicBool = AtomicBool::new(false);
+/// 켜기 직전의 넘버락 상태 — 끄거나 종료하거나 화면을 잠글 때 되돌린다
+static ORIG_NUMLOCK: AtomicBool = AtomicBool::new(false);
+/// 우리가 숫자 키로 「눌림」을 보낸 넘패드 키. 「뗌」도 숫자 키로 짝지어 보낸다.
+static HELD: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+/// 바꾸지 않고 그대로 통과시킨 「눌림」 — 꺼 둔 동안 누른 키. 뗌도 그대로 통과시킨다.
+static PASSED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static ICON_ON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+static ICON_OFF: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// 주 스레드에서 마지막으로 넘버락을 바꾼 때
+    static LAST_NUMLOCK_TOGGLE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 고정 길이 UTF-16 칸(트레이 툴팁 등)에 문자열을 채운다
+fn fill_wide(dst: &mut [u16], s: &str) {
+    let mut i = 0;
+    for c in s.encode_utf16() {
+        if i + 1 >= dst.len() {
+            break;
+        }
+        dst[i] = c;
+        i += 1;
+    }
+    dst[i] = 0;
+}
+
+fn message_box(hwnd: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
+    let text = wide(text);
+    let title = wide(APP_NAME);
+    unsafe {
+        MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), icon);
+    }
+}
+
+// ── 키 보내기 ────────────────────────────────────────────
+
+/// 키 하나를 보낸다. 보냈으면 true (관리자 창 등에 막히면 false)
+fn send_key(vk: u16, scan: u16, up: bool, extended: bool) -> bool {
+    let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: MARK },
+        },
+    };
+    unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+}
+
+/// 넘버락이 켜져 있는가.
+/// 새 스레드에서 읽는다 — GetKeyState 는 「그 스레드가 키 메시지를 읽은 시점」의 값이라,
+/// 키 메시지를 받지 않는 주 스레드에서 읽으면 낡은 값일 수 있다. 새 스레드는 현재 값으로 시작한다.
+fn numlock_on() -> bool {
+    std::thread::spawn(|| unsafe { GetKeyState(VK_NUMLOCK as i32) & 1 != 0 })
+        .join()
+        .unwrap_or(false)
+}
+
+/// 넘버락을 원하는 상태로 맞춘다. force=false 면 방금 바꾼 지 얼마 안 됐을 때 건너뛴다.
+fn set_numlock(on: bool, force: bool) {
+    if !force {
+        let recent = LAST_NUMLOCK_TOGGLE.with(|t| t.get().is_some_and(|i| i.elapsed() < NUMLOCK_SETTLE));
+        if recent {
+            return;
+        }
+    }
+    if numlock_on() != on {
+        // NumLock 은 확장 키(스캔코드 0x45 + 확장 플래그)로 보낸다 — Pause 와 헷갈리지 않게
+        send_key(VK_NUMLOCK, 0x45, false, true);
+        send_key(VK_NUMLOCK, 0x45, true, true);
+        LAST_NUMLOCK_TOGGLE.with(|t| t.set(Some(Instant::now())));
+    }
+}
+
+/// 우리가 눌러 둔 숫자 키를 전부 뗀다 (종료할 때)
+fn release_held() {
+    for (i, held) in HELD.iter().enumerate() {
+        if held.swap(false, Relaxed) {
+            let (sc, vk) = NUMPAD[i];
+            send_key(vk, sc as u16, true, false);
+        }
+    }
+}
+
+// ── 키보드 훅 (훅 스레드) ─────────────────────────────────
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        // 우리가 보낸 키는 건드리지 않는다
+        if k.dwExtraInfo != MARK {
+            let injected = k.flags & LLKHF_INJECTED != 0;
+            let extended = k.flags & LLKHF_EXTENDED != 0;
+            let up = k.flags & LLKHF_UP != 0;
+
+            // NumLock 키는 켜 둔 동안 아무 일도 안 한다 (사람이 누른 것만 막는다)
+            if k.vkCode == VK_NUMLOCK as u32 && !injected && ENABLED.load(Relaxed) {
+                return 1;
+            }
+            if !extended {
+                if let Some(i) = NUMPAD.iter().position(|&(sc, _)| sc == k.scanCode) {
+                    let (sc, vk) = NUMPAD[i];
+                    if up {
+                        if HELD[i].swap(false, Relaxed) {
+                            // 숫자 키로 보낸 눌림의 짝 — 뗌도 숫자 키로
+                            if send_key(vk, sc as u16, true, false) {
+                                return 1;
+                            }
+                        } else {
+                            // 그대로 통과시킨 눌림의 짝 — 뗌도 그대로
+                            PASSED[i].store(false, Relaxed);
+                        }
+                    } else if PASSED[i].load(Relaxed) {
+                        // 꺼 둔 동안 눌러 놓은 키의 자동 반복 — 뗄 때까지 그대로 통과
+                    } else if ENABLED.load(Relaxed) {
+                        // 보내기에 실패하면(관리자 창 등) 원래 키를 막지 않는다 — 키가 사라지지 않게
+                        if send_key(vk, sc as u16, false, false) {
+                            HELD[i].store(true, Relaxed);
+                            return 1;
+                        }
+                    } else {
+                        PASSED[i].store(true, Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// 훅 스레드를 띄운다. 훅을 걸었으면 true
+fn start_hook_thread() -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let handle = std::thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(null());
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0);
+        HOOK_THREAD_ID.store(GetCurrentThreadId(), Relaxed);
+        let _ = tx.send(!hook.is_null());
+        if hook.is_null() {
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+        UnhookWindowsHookEx(hook);
+    });
+    let ok = rx.recv().unwrap_or(false);
+    *HOOK_THREAD.lock().unwrap() = Some(handle);
+    ok
+}
+
+fn stop_hook_thread() {
+    let id = HOOK_THREAD_ID.swap(0, Relaxed);
+    if id != 0 {
+        unsafe {
+            PostThreadMessageW(id, WM_QUIT, 0, 0);
+        }
+    }
+    if let Some(h) = HOOK_THREAD.lock().unwrap().take() {
+        let _ = h.join();
+    }
+}
+
+// ── 윈도우 시작 시 실행 (HKCU\...\Run) ──────────────────────
+
+fn exe_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\"", exe.display()))
+}
+
+fn startup_value() -> Option<String> {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let n = (len as usize / 2).min(buf.len());
+    // 첫 NUL 에서 자른다
+    let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn set_startup(on: bool) -> bool {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
+    let rc = unsafe {
+        if on {
+            let Some(cmd) = exe_command() else { return false };
+            let data = wide(&cmd);
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
+        }
+    };
+    rc == ERROR_SUCCESS
+}
+
+// ── 트레이 (주 스레드) ────────────────────────────────────
+
+fn load_png_icon(png: &[u8]) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON);
+        let icon = CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, TRUE, 0x0003_0000, size, size, LR_DEFAULTCOLOR);
+        if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon }
+    }
+}
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid
+}
+
+/// 트레이 아이콘을 올리거나 고친다. 처음 올리기에 실패하면(로그인 직후 탐색기가 바쁠 때 등) 다시 시도한다.
+fn tray_update(hwnd: HWND, add: bool) {
+    let on = ENABLED.load(Relaxed);
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = if on { ICON_ON.load(Relaxed) } else { ICON_OFF.load(Relaxed) };
+    let tip = if on {
+        format!("{APP_NAME} — 켜짐 (넘패드는 항상 숫자)")
+    } else {
+        format!("{APP_NAME} — 꺼짐")
+    };
+    fill_wide(&mut nid.szTip, &tip);
+    unsafe {
+        if add || !TRAY_ADDED.load(Relaxed) {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                TRAY_ADDED.store(true, Relaxed);
+                KillTimer(hwnd, TIMER_TRAY_RETRY);
+            } else {
+                TRAY_ADDED.store(false, Relaxed);
+                SetTimer(hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_MS, None);
+            }
+        } else {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+fn tray_remove(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    TRAY_ADDED.store(false, Relaxed);
+}
+
+fn set_enabled(hwnd: HWND, on: bool) {
+    if on && !ENABLED.load(Relaxed) {
+        // 켜기 직전 상태를 기억해 둔다 — 끌 때 이 상태로 되돌린다
+        ORIG_NUMLOCK.store(numlock_on(), Relaxed);
+    }
+    ENABLED.store(on, Relaxed);
+    if !LOCKED.load(Relaxed) {
+        if on {
+            set_numlock(false, true);
+        } else {
+            // 끄면 넘버락을 켜기 전 상태로 되돌린다 — NumLock 키도 다시 평소대로 동작한다
+            set_numlock(ORIG_NUMLOCK.load(Relaxed), true);
+        }
+    }
+    tray_update(hwnd, false);
+}
+
+fn show_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        let checked = |b: bool| if b { MF_CHECKED } else { MF_UNCHECKED };
+        let t_toggle = wide("켜짐");
+        let t_startup = wide("윈도우 시작 시 실행");
+        let t_exit = wide("종료");
+        AppendMenuW(menu, MF_STRING | checked(ENABLED.load(Relaxed)), ID_TOGGLE, t_toggle.as_ptr());
+        AppendMenuW(menu, MF_STRING | checked(startup_value().is_some()), ID_STARTUP, t_startup.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, t_exit.as_ptr());
+        SetMenuDefaultItem(menu, ID_TOGGLE as u32, FALSE as u32);
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // 메뉴 바깥을 누르면 닫히게 하는 공식 요령: 앞으로 가져온 뒤 띄우고, 끝나면 빈 메시지
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+
+        match cmd as usize {
+            ID_TOGGLE => set_enabled(hwnd, !ENABLED.load(Relaxed)),
+            ID_STARTUP => {
+                let want = startup_value().is_none();
+                if !set_startup(want) {
+                    message_box(hwnd, "시작프로그램 설정을 바꾸지 못했습니다.", MB_ICONWARNING);
+                }
+            }
+            ID_EXIT => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn cleanup(hwnd: HWND) {
+    // 훅을 먼저 멈춘 뒤 눌린 키를 뗀다 — 순서가 바뀌면 그 사이 들어온 키가 다시 눌림으로 남는다
+    stop_hook_thread();
+    release_held();
+    let was_enabled = ENABLED.swap(false, Relaxed);
+    if was_enabled && !LOCKED.load(Relaxed) {
+        set_numlock(ORIG_NUMLOCK.load(Relaxed), true);
+    }
+    tray_remove(hwnd);
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            match lparam as u32 {
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                WM_LBUTTONDBLCLK => set_enabled(hwnd, !ENABLED.load(Relaxed)),
+                _ => {}
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_NUMLOCK => {
+            // 다른 프로그램 등 훅 밖에서 넘버락이 켜지면 다시 끈다
+            if ENABLED.load(Relaxed) && !LOCKED.load(Relaxed) {
+                set_numlock(false, false);
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_TRAY_RETRY => {
+            tray_update(hwnd, true);
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wparam as u32 {
+                WTS_SESSION_LOCK => {
+                    // 잠금 화면에는 훅이 닿지 않는다 — 넘패드로 PIN 을 칠 수 있게 넘버락을 원래대로
+                    LOCKED.store(true, Relaxed);
+                    if ENABLED.load(Relaxed) {
+                        set_numlock(ORIG_NUMLOCK.load(Relaxed), true);
+                    }
+                }
+                WTS_SESSION_UNLOCK => {
+                    LOCKED.store(false, Relaxed);
+                    if ENABLED.load(Relaxed) {
+                        set_numlock(false, true);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_ENDSESSION if wparam != 0 => {
+            cleanup(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            cleanup(hwnd);
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ if msg != 0 && msg == WM_TASKBAR_CREATED.load(Relaxed) => {
+            // 탐색기가 다시 시작되면 트레이 아이콘을 다시 올린다
+            tray_update(hwnd, true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn main() {
+    unsafe {
+        // 한 번에 하나만 돈다. 관리자 권한으로 먼저 뜬 쪽의 뮤텍스는 일반 권한에서 열지 못해
+        // NULL + ERROR_ACCESS_DENIED 가 오는데, 그것도 「이미 실행 중」이다.
+        let mutex_name = wide(MUTEX_NAME);
+        let mutex = CreateMutexW(null(), FALSE, mutex_name.as_ptr());
+        let err = GetLastError();
+        if mutex.is_null() || err == ERROR_ALREADY_EXISTS {
+            message_box(
+                null_mut(),
+                "이미 실행 중입니다. 작업표시줄 트레이(숨긴 아이콘 ^ 포함)의 아이콘을 확인해 주세요.",
+                MB_ICONINFORMATION,
+            );
+            return;
+        }
+
+        let hinst = GetModuleHandleW(null());
+        let class = wide("numpad-fix-window");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let title = wide(APP_NAME);
+        // 보이지 않는 창 — 트레이 메시지·타이머·잠금 알림을 받는 자리
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
+        if hwnd.is_null() {
+            return;
+        }
+
+        let tb = wide("TaskbarCreated");
+        let tb_msg = RegisterWindowMessageW(tb.as_ptr());
+        WM_TASKBAR_CREATED.store(tb_msg, Relaxed);
+        // 관리자 권한으로 돌 때도 탐색기의 「작업표시줄 다시 생김」 알림을 받게 한다
+        ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, null_mut());
+        ICON_ON.store(load_png_icon(TRAY_ON_PNG), Relaxed);
+        ICON_OFF.store(load_png_icon(TRAY_OFF_PNG), Relaxed);
+
+        // 실행 파일을 옮긴 뒤 실행하면, 자동 시작 항목이 옛 경로를 가리키지 않게 고친다
+        if let (Some(v), Some(cmd)) = (startup_value(), exe_command()) {
+            if !v.eq_ignore_ascii_case(&cmd) {
+                set_startup(true);
+            }
+        }
+
+        if !start_hook_thread() {
+            message_box(hwnd, "키보드 훅을 걸지 못했습니다. 프로그램을 종료합니다.", MB_ICONERROR);
+            DestroyWindow(hwnd);
+            return;
+        }
+
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        tray_update(hwnd, true);
+        set_enabled(hwnd, true);
+        SetTimer(hwnd, TIMER_NUMLOCK, NUMLOCK_CHECK_MS, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        CloseHandle(mutex);
+    }
+}
