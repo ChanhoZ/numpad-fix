@@ -18,10 +18,11 @@ One key press in, one key press out — a 1:1 remap. There are no macros (no sin
 ## Usage
 
 1. Download `numpad-fix.exe` from [Releases](../../releases), put it in any folder and run it.
-2. An icon appears in the system tray (blue = on, gray = off). On Windows 11 it may start inside the hidden icons (`^`); drag it onto the taskbar for easy access. Right-click menu (the menu is in Korean):
-   - **켜짐** (On) — toggle on/off (double-clicking the icon does the same). Turning it off restores the Num Lock state from just before it was turned on, and the Num Lock key works normally again.
-   - **윈도우 시작 시 실행** (Run at Windows startup) — when checked, it starts automatically at sign-in (registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
-   - **종료** (Exit)
+2. An icon appears in the system tray (blue = on, gray = off). On Windows 11 it may start inside the hidden icons (`^`); drag it onto the taskbar for easy access. Right-click menu:
+   - **On** — toggle on/off (double-clicking the icon does the same). Turning it off restores the Num Lock state from just before it was turned on, and the Num Lock key works normally again.
+   - **Run at Windows startup** — when checked, it starts automatically at sign-in (registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+   - **Language (언어)** — Automatic (follows the Windows display language: Korean on Korean Windows, English otherwise), English, or 한국어. Picking English or 한국어 saves the choice under `HKCU\Software\numpad-fix`; picking Automatic removes it again.
+   - **Exit**
 3. Autostart follows **the location of the exe you ran last**. If you move the exe, run it once from the new place. Conversely, running a copy from another folder moves the autostart entry there.
 
 ## Good to know
@@ -38,11 +39,12 @@ One key press in, one key press out — a 1:1 remap. There are no macros (no sin
 
 There is no installer, so removing it is simple:
 
-1. In the tray menu, uncheck **윈도우 시작 시 실행** (Run at Windows startup). This removes the autostart entry.
-2. Click **종료** (Exit). Num Lock returns to its previous state.
-3. Delete `numpad-fix.exe`.
+1. In the tray menu, uncheck **Run at Windows startup**. This removes the autostart entry.
+2. In **Language (언어)**, pick **Automatic**. This removes the saved language setting.
+3. Click **Exit**. Num Lock returns to its previous state.
+4. Delete `numpad-fix.exe`.
 
-If you deleted the exe without unchecking autostart first, open `Win+R` → `regedit` → `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` and delete the `numpad-fix` value, or disable it in Task Manager's "Startup apps" tab.
+If you deleted the exe without unchecking autostart first, open `Win+R` → `regedit` → `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` and delete the `numpad-fix` value, or disable it in Task Manager's "Startup apps" tab. The language setting, if any, is the `HKEY_CURRENT_USER\Software\numpad-fix` key.
 
 ## Code signing policy
 

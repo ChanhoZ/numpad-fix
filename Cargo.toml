@@ -1,13 +1,13 @@
 [package]
 name = "numpad-fix"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Shift+넘패드를 숫자 키 조합으로 보내 주는 Windows 트레이 프로그램"
+description = "Windows tray utility that keeps the numpad typing digits so Shift+Numpad works as SHIFT-NUMPAD1"
 
 [dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_RemoteDesktop"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_RemoteDesktop", "Win32_Globalization"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

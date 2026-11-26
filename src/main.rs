@@ -25,11 +25,12 @@
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
@@ -38,9 +39,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const APP_NAME: &str = "넘패드고정";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "numpad-fix";
+/// 설정 저장 자리 — 지금은 언어 설정 하나뿐이다
+const SETTINGS_KEY: &str = r"Software\numpad-fix";
+const LANG_VALUE: &str = "Language";
 const MUTEX_NAME: &str = "Local\\numpad-fix-single-instance";
 
 /// 우리가 보낸 키에 다는 표식 — 훅이 자기가 보낸 키를 다시 바꾸지 않게 한다.
@@ -58,6 +61,9 @@ const NUMLOCK_SETTLE: Duration = Duration::from_secs(2);
 const ID_TOGGLE: usize = 1;
 const ID_STARTUP: usize = 2;
 const ID_EXIT: usize = 3;
+const ID_LANG_AUTO: usize = 10;
+const ID_LANG_EN: usize = 11;
+const ID_LANG_KO: usize = 12;
 
 static TRAY_ON_PNG: &[u8] = include_bytes!("../assets/tray-on.png");
 static TRAY_OFF_PNG: &[u8] = include_bytes!("../assets/tray-off.png");
@@ -98,6 +104,110 @@ thread_local! {
     static LAST_NUMLOCK_TOGGLE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+// ── 언어 ─────────────────────────────────────────────────
+//
+// 기본은 Windows 표시 언어를 따른다(한국어면 한국어, 그 밖에는 영어).
+// 트레이 메뉴에서 고르면 HKCU\Software\numpad-fix 의 Language 값에 저장한다.
+
+const LANG_AUTO: u8 = 0;
+const LANG_EN: u8 = 1;
+const LANG_KO: u8 = 2;
+/// 사용자가 고른 언어 설정 (자동·영어·한국어)
+static LANG_SETTING: AtomicU8 = AtomicU8::new(LANG_AUTO);
+
+fn system_is_korean() -> bool {
+    // LANGID 의 아래 10비트가 기본 언어 — 0x12 가 한국어
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x12 }
+}
+
+fn korean() -> bool {
+    match LANG_SETTING.load(Relaxed) {
+        LANG_EN => false,
+        LANG_KO => true,
+        _ => system_is_korean(),
+    }
+}
+
+/// 화면에 보이는 문구
+#[derive(Clone, Copy)]
+enum Msg {
+    AppName,
+    TipOn,
+    TipOff,
+    MenuOn,
+    MenuStartup,
+    MenuLanguage,
+    LangAuto,
+    MenuExit,
+    AlreadyRunning,
+    StartupFailed,
+    HookFailed,
+}
+
+fn t(m: Msg) -> &'static str {
+    use Msg::*;
+    if korean() {
+        match m {
+            AppName => "넘패드고정",
+            TipOn => "넘패드고정 — 켜짐 (넘패드는 항상 숫자)",
+            TipOff => "넘패드고정 — 꺼짐",
+            MenuOn => "켜짐",
+            MenuStartup => "윈도우 시작 시 실행",
+            MenuLanguage => "언어 (Language)",
+            LangAuto => "자동 (Windows 언어)",
+            MenuExit => "종료",
+            AlreadyRunning => "이미 실행 중입니다. 작업표시줄 트레이(숨긴 아이콘 ^ 포함)의 아이콘을 확인해 주세요.",
+            StartupFailed => "시작프로그램 설정을 바꾸지 못했습니다.",
+            HookFailed => "키보드 훅을 걸지 못했습니다. 프로그램을 종료합니다.",
+        }
+    } else {
+        match m {
+            AppName => "numpad-fix",
+            TipOn => "numpad-fix — On (numpad always types digits)",
+            TipOff => "numpad-fix — Off",
+            MenuOn => "On",
+            MenuStartup => "Run at Windows startup",
+            MenuLanguage => "Language (언어)",
+            LangAuto => "Automatic (Windows language)",
+            MenuExit => "Exit",
+            AlreadyRunning => "numpad-fix is already running. Look for its icon in the system tray (including hidden icons ^).",
+            StartupFailed => "Could not change the startup setting.",
+            HookFailed => "Could not install the keyboard hook. The program will exit.",
+        }
+    }
+}
+
+fn load_lang_setting() {
+    let v = match reg_get_sz(SETTINGS_KEY, LANG_VALUE).as_deref() {
+        Some("en") => LANG_EN,
+        Some("ko") => LANG_KO,
+        _ => LANG_AUTO,
+    };
+    LANG_SETTING.store(v, Relaxed);
+}
+
+fn save_lang_setting(v: u8) {
+    LANG_SETTING.store(v, Relaxed);
+    // 저장에 실패해도 이번 실행에는 바뀐 언어로 보인다 — 다음 실행에 기본으로 돌아갈 뿐이라 알리지 않는다
+    match v {
+        LANG_EN => {
+            reg_set_sz(SETTINGS_KEY, LANG_VALUE, "en");
+        }
+        LANG_KO => {
+            reg_set_sz(SETTINGS_KEY, LANG_VALUE, "ko");
+        }
+        _ => {
+            // 「자동」은 기본값이라 저장하지 않는다 — 값과, 비었으면 설정 키까지 지워 아무것도 남기지 않는다
+            let key = wide(SETTINGS_KEY);
+            let name = wide(LANG_VALUE);
+            unsafe {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+                RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()); // 하위 키가 있으면 지워지지 않는다
+            }
+        }
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -117,7 +227,7 @@ fn fill_wide(dst: &mut [u16], s: &str) {
 
 fn message_box(hwnd: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
     let text = wide(text);
-    let title = wide(APP_NAME);
+    let title = wide(t(Msg::AppName));
     unsafe {
         MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), icon);
     }
@@ -263,8 +373,13 @@ fn exe_command() -> Option<String> {
 }
 
 fn startup_value() -> Option<String> {
-    let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
+    reg_get_sz(RUN_KEY, RUN_VALUE)
+}
+
+/// HKCU 아래 문자열 값을 읽는다. 없으면 None
+fn reg_get_sz(subkey: &str, value: &str) -> Option<String> {
+    let key = wide(subkey);
+    let name = wide(value);
     let mut buf = [0u16; 1024];
     let mut len = (buf.len() * 2) as u32;
     let rc = unsafe {
@@ -287,26 +402,33 @@ fn startup_value() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-fn set_startup(on: bool) -> bool {
-    let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
+/// HKCU 아래 문자열 값을 쓴다. 키가 없으면 만든다
+fn reg_set_sz(subkey: &str, value: &str, data: &str) -> bool {
+    let key = wide(subkey);
+    let name = wide(value);
+    let data = wide(data);
     let rc = unsafe {
-        if on {
-            let Some(cmd) = exe_command() else { return false };
-            let data = wide(&cmd);
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * 2) as u32,
-            )
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
-        }
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        )
     };
     rc == ERROR_SUCCESS
+}
+
+fn set_startup(on: bool) -> bool {
+    if on {
+        let Some(cmd) = exe_command() else { return false };
+        reg_set_sz(RUN_KEY, RUN_VALUE, &cmd)
+    } else {
+        let key = wide(RUN_KEY);
+        let name = wide(RUN_VALUE);
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) == ERROR_SUCCESS }
+    }
 }
 
 // ── 트레이 (주 스레드) ────────────────────────────────────
@@ -334,12 +456,7 @@ fn tray_update(hwnd: HWND, add: bool) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = if on { ICON_ON.load(Relaxed) } else { ICON_OFF.load(Relaxed) };
-    let tip = if on {
-        format!("{APP_NAME} — 켜짐 (넘패드는 항상 숫자)")
-    } else {
-        format!("{APP_NAME} — 꺼짐")
-    };
-    fill_wide(&mut nid.szTip, &tip);
+    fill_wide(&mut nid.szTip, t(if on { Msg::TipOn } else { Msg::TipOff }));
     unsafe {
         if add || !TRAY_ADDED.load(Relaxed) {
             if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
@@ -384,11 +501,29 @@ fn show_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         let checked = |b: bool| if b { MF_CHECKED } else { MF_UNCHECKED };
-        let t_toggle = wide("켜짐");
-        let t_startup = wide("윈도우 시작 시 실행");
-        let t_exit = wide("종료");
+        let t_toggle = wide(t(Msg::MenuOn));
+        let t_startup = wide(t(Msg::MenuStartup));
+        let t_language = wide(t(Msg::MenuLanguage));
+        let t_exit = wide(t(Msg::MenuExit));
+        // 언어 하위 메뉴 — 언어 이름은 그 언어로 쓴다(어느 언어로 보고 있든 찾을 수 있게)
+        let t_auto = wide(t(Msg::LangAuto));
+        let t_en = wide("English");
+        let t_ko = wide("한국어");
+        let lang_menu = CreatePopupMenu();
+        AppendMenuW(lang_menu, MF_STRING, ID_LANG_AUTO, t_auto.as_ptr());
+        AppendMenuW(lang_menu, MF_STRING, ID_LANG_EN, t_en.as_ptr());
+        AppendMenuW(lang_menu, MF_STRING, ID_LANG_KO, t_ko.as_ptr());
+        // 고른 항목에 동그라미 표시 — 문서에 있는 방법(CheckMenuRadioItem)으로 단다
+        let cur_id = match LANG_SETTING.load(Relaxed) {
+            LANG_EN => ID_LANG_EN,
+            LANG_KO => ID_LANG_KO,
+            _ => ID_LANG_AUTO,
+        };
+        CheckMenuRadioItem(lang_menu, ID_LANG_AUTO as u32, ID_LANG_KO as u32, cur_id as u32, MF_BYCOMMAND);
+
         AppendMenuW(menu, MF_STRING | checked(ENABLED.load(Relaxed)), ID_TOGGLE, t_toggle.as_ptr());
         AppendMenuW(menu, MF_STRING | checked(startup_value().is_some()), ID_STARTUP, t_startup.as_ptr());
+        AppendMenuW(menu, MF_STRING | MF_POPUP, lang_menu as usize, t_language.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_EXIT, t_exit.as_ptr());
         SetMenuDefaultItem(menu, ID_TOGGLE as u32, FALSE as u32);
@@ -399,15 +534,23 @@ fn show_menu(hwnd: HWND) {
         SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
+        DestroyMenu(menu); // 붙어 있는 하위 메뉴도 함께 지워진다
 
         match cmd as usize {
             ID_TOGGLE => set_enabled(hwnd, !ENABLED.load(Relaxed)),
             ID_STARTUP => {
                 let want = startup_value().is_none();
                 if !set_startup(want) {
-                    message_box(hwnd, "시작프로그램 설정을 바꾸지 못했습니다.", MB_ICONWARNING);
+                    message_box(hwnd, t(Msg::StartupFailed), MB_ICONWARNING);
                 }
+            }
+            id @ (ID_LANG_AUTO | ID_LANG_EN | ID_LANG_KO) => {
+                save_lang_setting(match id {
+                    ID_LANG_EN => LANG_EN,
+                    ID_LANG_KO => LANG_KO,
+                    _ => LANG_AUTO,
+                });
+                tray_update(hwnd, false); // 툴팁을 새 언어로
             }
             ID_EXIT => {
                 DestroyWindow(hwnd);
@@ -493,12 +636,9 @@ fn main() {
         let mutex_name = wide(MUTEX_NAME);
         let mutex = CreateMutexW(null(), FALSE, mutex_name.as_ptr());
         let err = GetLastError();
+        load_lang_setting();
         if mutex.is_null() || err == ERROR_ALREADY_EXISTS {
-            message_box(
-                null_mut(),
-                "이미 실행 중입니다. 작업표시줄 트레이(숨긴 아이콘 ^ 포함)의 아이콘을 확인해 주세요.",
-                MB_ICONINFORMATION,
-            );
+            message_box(null_mut(), t(Msg::AlreadyRunning), MB_ICONINFORMATION);
             return;
         }
 
@@ -511,7 +651,7 @@ fn main() {
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
-        let title = wide(APP_NAME);
+        let title = wide("numpad-fix");
         // 보이지 않는 창 — 트레이 메시지·타이머·잠금 알림을 받는 자리
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
         if hwnd.is_null() {
@@ -534,7 +674,7 @@ fn main() {
         }
 
         if !start_hook_thread() {
-            message_box(hwnd, "키보드 훅을 걸지 못했습니다. 프로그램을 종료합니다.", MB_ICONERROR);
+            message_box(hwnd, t(Msg::HookFailed), MB_ICONERROR);
             DestroyWindow(hwnd);
             return;
         }

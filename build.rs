@@ -38,10 +38,10 @@ FILETYPE 0x1
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
-    BLOCK "041204B0"
+    BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "넘패드고정 — 넘패드를 항상 숫자로"
-      VALUE "ProductName", "넘패드고정 (numpad-fix)"
+      VALUE "FileDescription", "numpad-fix — keeps the numpad typing digits"
+      VALUE "ProductName", "numpad-fix"
       VALUE "FileVersion", "{version}"
       VALUE "ProductVersion", "{version}"
       VALUE "OriginalFilename", "numpad-fix.exe"
@@ -50,7 +50,7 @@ BEGIN
   END
   BLOCK "VarFileInfo"
   BEGIN
-    VALUE "Translation", 0x0412, 1200
+    VALUE "Translation", 0x0409, 1200
   END
 END
 "#
