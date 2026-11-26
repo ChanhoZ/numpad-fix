@@ -122,6 +122,6 @@ jobs:
           generate_release_notes: true
           # SignPath 조건: 다운로드·릴리스 페이지에도 「Code signing policy」를 단다
           body: |
-            쓰는 법과 알아 둘 점은 [README](https://github.com/${{ github.repository }}#readme)에 있습니다. 받은 파일은 `numpad-fix.exe.sha256` 으로 확인할 수 있습니다.
+            See the [README](https://github.com/${{ github.repository }}#readme) ([한국어](https://github.com/${{ github.repository }}/blob/main/README.ko.md)) for usage and notes. Verify the download with `numpad-fix.exe.sha256`.
 
             **Code signing policy:** [CODE_SIGNING_POLICY.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md)
