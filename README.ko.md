@@ -50,7 +50,7 @@
 
 ## 코드 서명 정책 (Code signing policy)
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). 팀 역할·서명 대상·개인정보 정책은 [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)(영문)에 있습니다.
+릴리스 파일은 지금 **코드 서명이 되어 있지 않습니다.** 그래서 exe를 처음 실행할 때 Windows SmartScreen 경고가 뜰 수 있습니다(「추가 정보」 → 「실행」). 받은 파일이 릴리스와 같은지는 `numpad-fix.exe.sha256`으로 확인할 수 있습니다. 팀 역할·서명 대상·개인정보 정책은 [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)(영문)에 있습니다.
 
 ## 직접 빌드하기
 

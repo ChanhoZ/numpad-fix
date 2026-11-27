@@ -50,7 +50,7 @@ If you deleted the exe without unchecking autostart first, open `Win+R` → `reg
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Team roles, what is signed, and the privacy policy are described in [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+Release binaries are currently **not code-signed**, so Windows SmartScreen may show a warning the first time you run the exe ("More info" → "Run anyway"). You can check that your download matches the release with `numpad-fix.exe.sha256`. Team roles, what would be signed, and the privacy policy are described in [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
 
 ## Building from source
 

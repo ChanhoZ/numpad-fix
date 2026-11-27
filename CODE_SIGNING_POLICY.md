@@ -1,6 +1,6 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Release binaries are currently not code-signed. This document describes the policy that applies whenever this project's releases are signed.
 
 ## Team roles
 
