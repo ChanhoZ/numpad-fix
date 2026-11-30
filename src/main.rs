@@ -34,7 +34,9 @@ use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -53,6 +55,9 @@ const MARK: usize = 0x4E55_4D50; // "NUMP"
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_NUMLOCK: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
+const TIMER_REHOOK: usize = 3;
+/// 훅을 다시 거는 주기 — 시스템이 떼어 버렸어도 이 시간 안에 되살아난다
+const REHOOK_MS: u32 = 15_000;
 const NUMLOCK_CHECK_MS: u32 = 500;
 const TRAY_RETRY_MS: u32 = 2000;
 /// 넘버락을 바꾼 직후에는 이만큼 다시 바꾸지 않는다 — 상태를 늦게 읽어 왔다 갔다 하는 것을 막는다
@@ -92,8 +97,8 @@ static ORIG_NUMLOCK: AtomicBool = AtomicBool::new(false);
 static HELD: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
 /// 바꾸지 않고 그대로 통과시킨 「눌림」 — 꺼 둔 동안 누른 키. 뗌도 그대로 통과시킨다.
 static PASSED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
-static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// 지금 훅을 들고 있는 스레드 (스레드 ID, 핸들)
+static HOOK_THREAD: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 static ICON_ON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 static ICON_OFF: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -331,37 +336,71 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// 훅 스레드를 띄운다. 훅을 걸었으면 true
-fn start_hook_thread() -> bool {
-    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+/// 훅을 건 스레드를 하나 띄운다. 훅을 못 걸었으면 None
+fn spawn_hook_thread() -> Option<(u32, JoinHandle<()>)> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
     let handle = std::thread::spawn(move || unsafe {
+        // 바쁠 때도 훅이 제시간에 답하게 우선순위를 올린다 — 이 스레드는 키가 올 때만 깨어난다
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let mut msg: MSG = std::mem::zeroed();
+        // 메시지 큐를 확실히 만들어 둔다 — 없으면 끝내라는 WM_QUIT 을 못 받는다
+        PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
         let hinst = GetModuleHandleW(null());
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0);
-        HOOK_THREAD_ID.store(GetCurrentThreadId(), Relaxed);
-        let _ = tx.send(!hook.is_null());
         if hook.is_null() {
+            let _ = tx.send(None);
             return;
         }
-        let mut msg: MSG = std::mem::zeroed();
+        let _ = tx.send(Some(GetCurrentThreadId()));
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
         }
         UnhookWindowsHookEx(hook);
     });
-    let ok = rx.recv().unwrap_or(false);
-    *HOOK_THREAD.lock().unwrap() = Some(handle);
-    ok
+    match rx.recv() {
+        Ok(Some(id)) => Some((id, handle)),
+        _ => {
+            let _ = handle.join();
+            None
+        }
+    }
+}
+
+/// 훅 스레드에 끝내라고 알리고 끝날 때까지 기다린다.
+/// 알림을 끝내 못 보내면 기다리지 않고 놓아 준다 — 주 스레드가 영영 멈추는 것보다 낫다
+fn quit_hook_thread(t: (u32, JoinHandle<()>)) {
+    for _ in 0..5 {
+        if unsafe { PostThreadMessageW(t.0, WM_QUIT, 0, 0) } != 0 {
+            let _ = t.1.join();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// 훅을 (다시) 건다. 새 훅을 먼저 걸고 옛 훅을 뗀다 — 그 사이 키가 빠지지 않게.
+/// 새 훅이 체인 맨 앞에 붙어 넘패드 키를 먼저 바꿔 버리므로 둘이 겹쳐도 두 번 바뀌지 않는다.
+///
+/// 다시 거는 이유: Windows 7 이후로는 저수준 훅이 제시간(LowLevelHooksTimeout)에
+/// 답하지 못하면 시스템이 그 훅을 **알리지 않고 떼어 버린다**. 로그인 직후처럼 PC 가
+/// 바쁠 때 한 번 늦으면, 넘버락만 꺼진 채 넘패드가 방향키로 들어오는 상태가 된다
+/// (2026-12-01 재부팅 뒤 실제로 났다). 떼어졌는지 알 방법이 없으므로 주기적으로 다시 건다.
+/// 훅을 못 걸었으면 false — 옛 훅이 있었으면 그대로 둔다
+fn install_hook() -> bool {
+    let Some(new) = spawn_hook_thread() else {
+        return false;
+    };
+    let old = HOOK_THREAD.lock().unwrap().replace(new);
+    if let Some(old) = old {
+        quit_hook_thread(old);
+    }
+    true
 }
 
 fn stop_hook_thread() {
-    let id = HOOK_THREAD_ID.swap(0, Relaxed);
-    if id != 0 {
-        unsafe {
-            PostThreadMessageW(id, WM_QUIT, 0, 0);
-        }
-    }
-    if let Some(h) = HOOK_THREAD.lock().unwrap().take() {
-        let _ = h.join();
+    let old = HOOK_THREAD.lock().unwrap().take();
+    if let Some(old) = old {
+        quit_hook_thread(old);
     }
 }
 
@@ -488,6 +527,9 @@ fn set_enabled(hwnd: HWND, on: bool) {
     ENABLED.store(on, Relaxed);
     if !LOCKED.load(Relaxed) {
         if on {
+            // 켤 때마다 훅도 새로 건다 — 트레이에서 껐다 켜면 떼어진 훅이 바로 되살아난다
+            // (시작할 때는 main 이 건 직후라 한 번 더 걸게 되지만 해롭지 않다)
+            install_hook();
             set_numlock(false, true);
         } else {
             // 끄면 넘버락을 켜기 전 상태로 되돌린다 — NumLock 키도 다시 평소대로 동작한다
@@ -588,6 +630,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
+        WM_TIMER if wparam == TIMER_REHOOK => {
+            if ENABLED.load(Relaxed) && !LOCKED.load(Relaxed) {
+                install_hook();
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_TRAY_RETRY => {
             tray_update(hwnd, true);
             0
@@ -604,6 +652,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 WTS_SESSION_UNLOCK => {
                     LOCKED.store(false, Relaxed);
                     if ENABLED.load(Relaxed) {
+                        install_hook();
                         set_numlock(false, true);
                     }
                 }
@@ -673,7 +722,7 @@ fn main() {
             }
         }
 
-        if !start_hook_thread() {
+        if !install_hook() {
             message_box(hwnd, t(Msg::HookFailed), MB_ICONERROR);
             DestroyWindow(hwnd);
             return;
@@ -683,6 +732,7 @@ fn main() {
         tray_update(hwnd, true);
         set_enabled(hwnd, true);
         SetTimer(hwnd, TIMER_NUMLOCK, NUMLOCK_CHECK_MS, None);
+        SetTimer(hwnd, TIMER_REHOOK, REHOOK_MS, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
